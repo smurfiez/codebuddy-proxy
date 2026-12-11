@@ -1,0 +1,240 @@
+# codebuddy-proxy
+
+A tiny, zero-config **OpenAI-compatible API endpoint** backed by your
+[CodeBuddy](https://www.codebuddy.cn) account's models — Hy4 Flash (free),
+GLM 5.3, Kimi K3, DeepSeek V4, MiniMax, and the rest of the CodeBuddy catalog.
+Written in Rust, one small binary, no API keys to manage. Sister project of
+[freepi-proxy](https://github.com/smurfiez/freepi-proxy), same shape.
+
+```
+your apps (OpenAI SDK, opencode, curl, …)
+        │  OpenAI wire format: /v1/chat/completions, /v1/models
+        ▼
+   codebuddy-proxy (this crate)
+        │  Bearer <CodeBuddy IDE sign-in token>, OpenAI-compatible backend
+        ▼
+   copilot.tencent.com  ←  your CodeBuddy (CN) account & credits
+```
+
+**Features**
+
+- `/v1/chat/completions` — streaming (SSE pass-through) and non-streaming
+  (the backend only speaks streaming, so non-stream replies are collected
+  from the SSE stream server-side)
+- `/v1/models` — live list of the backend's current chat catalog, with each
+  model's context/output limits and tool/image support flags
+- **Tool calling works** — `tools`/`tool_choice` are forwarded as-is and the
+  backend answers with proper OpenAI `tool_calls` (verified end-to-end)
+- Real `usage` (token counts, incl. reasoning tokens) in every response
+- Request/reply logging to a file, freepi-proxy style
+- Optional bearer auth; loopback by default, LAN-ready
+- No subprocesses at runtime (except one `security` keychain lookup per
+  token load — cached for 60s, re-read immediately after an upstream 401)
+
+## Requirements
+
+- **Rust 1.75+** (`rustup`) — to build; nothing else at runtime
+- **macOS + a signed-in CodeBuddy IDE**: the proxy reads the login token the
+  IDE stores in its VSCode secret storage
+  (`~/Library/Application Support/CodeBuddy CN/User/globalStorage/state.vscdb`,
+  decrypted with the keychain item `CodeBuddy CN Safe Storage`). The
+  international CodeBuddy app's storage is read as a fallback.
+  On first run macOS may ask you to allow the read — click **Allow**.
+- Windows/Linux IDE secret storage works differently and is **not** supported
+  in v1 — but `CODEBUDDY_ACCESS_TOKEN` (below) bypasses token loading entirely
+  anywhere.
+
+> Usage spends **your** CodeBuddy account's credits/quota (the free
+> `hy4flash-free` model currently costs 0). Everything that hits the proxy
+> counts against the same allowance the IDE uses.
+
+## Quick start
+
+```
+git clone <this repo>   # or just cd here
+cargo build --release
+OPENAI_COMPAT_KEY=<pick-a-secret> ./target/release/codebuddy-proxy
+```
+
+Then point any OpenAI client at it:
+
+```
+export OPENAI_BASE_URL=http://127.0.0.1:8791/v1
+export OPENAI_API_KEY=<pick-a-secret>
+
+curl $OPENAI_BASE_URL/chat/completions \
+  -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"hy4flash-free","messages":[{"role":"user","content":"hello"}]}'
+```
+
+Or with the OpenAI Python/JS SDKs, set `base_url` / `OPENAI_BASE_URL` the same way.
+
+## Configuration (environment)
+
+| var | default | meaning |
+| --- | --- | --- |
+| `PORT` | `8791` | listen port |
+| `HOST` | `127.0.0.1` | bind address; `0.0.0.0` for LAN |
+| `OPENAI_COMPAT_KEY` | *(unset = no auth)* | if set, clients must send `Authorization: Bearer <key>` |
+| `MAX_CONCURRENT` | `3` | max in-flight backend calls (proxy self-throttle) |
+| `CODEBUDDY_PROXY_LOG` | `codebuddy-proxy.log` | log file path (in the working directory) |
+| `CODEBUDDY_ACCESS_TOKEN` | *(unset)* | use this token instead of reading the IDE secret storage |
+| `CODEBUDDY_UPSTREAM_BASE` | `https://copilot.tencent.com` | upstream base (testing) |
+
+The token is cached for 60 seconds and re-read from the IDE storage on an
+upstream `401` (the IDE refreshes its copy in place — access tokens live
+~28 days), so a re-login in CodeBuddy is picked up without a proxy restart.
+
+## Models
+
+`GET /v1/models` lists the backend's live chat catalog (fetched from
+`/v3/config` at startup; restart the proxy to refresh it) — currently 30
+models including `hy4flash-free` (the free default), `hy4std`, `glm-5.4`,
+`glm-5.3`, `glm-5.3-flash`, `glm-5.2`, `kimi-k3.1-pro`, `deepseek-v4-pro`,
+`deepseek-v4.1-flash`, `minimax-m4`, `space-bunny`, `mimo-v2.6-pro`, `step-5`.
+Image/video-generation entries are filtered out. Pass one per request:
+
+```
+{"model": "glm-5.3-flash", ...}
+```
+
+Provider-prefixed ids are accepted too (`codebuddy/hy4flash-free`). Unknown
+ids get a `400` listing the valid ones. The default is `hy4flash-free` when
+present, else the first catalog model.
+
+Note: most CodeBuddy models are reasoning models — tiny `max_tokens` values
+get consumed by thinking (`finish_reason: "length"`, empty content). Give
+agent use-cases a normal budget.
+
+## Tool calling
+
+Send standard OpenAI tools — the proxy forwards them untouched:
+
+```
+{
+  "model": "glm-5.3-flash",
+  "messages": [{"role":"user","content":"Weather in Paris?"}],
+  "tools": [{"type":"function","function":{"name":"get_weather","description":"…",
+             "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+}
+```
+
+The reply comes back with `finish_reason: "tool_calls"` and structured
+`tool_calls[].function.arguments` — send a `role:"tool"` message with the
+result and continue.
+
+## Upstream quirks (read this if you see errors)
+
+- **Streaming is mandatory upstream.** Non-stream backend requests are
+  rejected (`code 11101`). The proxy always asks the backend to stream and
+  either passes SSE through (streaming clients) or collects it into one
+  JSON completion (non-streaming clients).
+- **401 handling:** if the backend rejects the cached token, the proxy
+  re-reads the IDE's token once and retries once if it changed. If it still
+  fails, re-login in CodeBuddy CN and retry — no proxy restart needed.
+- The stream ends with one trailing empty `function_call` chunk before
+  `[DONE]`; pass-through clients tolerate it, and the non-stream collector
+  ignores it.
+- There is no per-account session-slot limit like free-pi's; requests are
+  keyed only by the `x-request-id` header (your `X-Conversation-Id` is
+  reused as it when sent).
+
+## Logging
+
+Every request and reply is logged to `codebuddy-proxy.log` (override with
+`CODEBUDDY_PROXY_LOG`), e.g.:
+
+```
+[2026-12-11T01:22:15Z] POST /v1/chat/completions model=hy4flash-free stream=false msgs=1 tools=0
+[2026-12-11T01:22:16Z] reply 200 OK model=hy4flash-free req=7f1a27af-…: OK
+```
+
+Streams log total bytes + the first 1 KiB; non-2xx upstream responses are
+logged in full. The log also mirrors to stdout.
+
+## Keep it running
+
+**macOS (launchd)** — edit `OPENAI_COMPAT_KEY` in the plist first if you want auth:
+
+```
+cp com.smurf.codebuddy-proxy.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.smurf.codebuddy-proxy.plist
+launchctl kickstart -k gui/$(id -u)/com.smurf.codebuddy-proxy
+```
+
+Stop/uninstall: `launchctl bootout gui/$(id -u)/com.smurf.codebuddy-proxy`.
+
+## Using with opencode
+
+Add to `~/.config/opencode/opencode.json`:
+
+```jsonc
+{
+  "providers": {
+    "codebuddy": {
+      "name": "CodeBuddy",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8791/v1",
+        "apiKey": "anything"
+      },
+      "models": {
+        "hy4flash-free": {
+          "name": "Hy4 flash (free)",
+          "limit": { "context": 960000, "output": 64000 },
+          "capabilities": { "tools": true, "attachment": true }
+        },
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash",
+          "limit": { "context": 1000000, "output": 131072 },
+          "capabilities": { "tools": true, "attachment": true }
+        }
+      }
+    }
+  }
+}
+```
+
+The `apiKey` value is ignored when the proxy runs without
+`OPENAI_COMPAT_KEY`, but it must be non-empty — opencode refuses to start a
+provider without one. Then use e.g. `--model codebuddy/hy4flash-free`.
+`/v1/models` carries every model's limits/flags if you want more than two
+entries above.
+
+## Troubleshooting
+
+| symptom | cause / fix |
+| --- | --- |
+| proxy exits at startup: "No CodeBuddy login token found" | CodeBuddy IDE never signed in, or its secret storage moved. Open CodeBuddy CN and sign in once, or set `CODEBUDDY_ACCESS_TOKEN`. |
+| macOS keychain dialog | the proxy (via `/usr/bin/security`) is reading the IDE's Safe Storage password — click **Allow** (once per binary path). |
+| `401` with "re-login in CodeBuddy CN" on every request | stored session expired/rotated — re-login in the IDE; the proxy re-reads the token after a 401, no restart needed |
+| empty replies with `finish_reason: "length"` | reasoning model spent `max_tokens` thinking; raise the budget |
+| `unknown model` 400 | id not in the startup catalog — check `GET /v1/models`, restart proxy to refresh the catalog |
+| `proxy busy` 429 | more than `MAX_CONCURRENT` (default 3) in-flight calls; raise `MAX_CONCURRENT` |
+
+## How it works
+
+- One async Rust process; stateless HTTP → HTTP(S) translation
+- The model catalog comes from CodeBuddy's `/v3/config` product endpoint at startup
+- Auth is the CodeBuddy IDE's own sign-in session, decrypted read-only from
+  its VSCode secret storage (keychain password → AES-128-CBC), sent as
+  `Authorization: Bearer …` plus `x-domain` / `x-product` / `x-request-id`
+  headers, mirroring what the official CLI sends
+- SSE streams are piped through byte-for-byte (the backend already speaks
+  OpenAI chunk format); the code differs from freepi-proxy mainly in token
+  loading and in collecting streams for non-streaming clients
+
+## Disclaimer
+
+This is an unofficial companion to CodeBuddy — it uses the login session your
+local IDE apps store on your machine and stays within the same account limits
+the IDE itself is subject to. It is meant for **personal use on your own
+machine/network**: there is no multi-tenant auth, rate limiting, or billing,
+and it is not affiliated with or endorsed by Tencent. Using IDE credentials
+outside the IDE may violate CodeBuddy's terms — keep it off the public
+internet, and expect to re-login in the IDE if upstream behaviour changes.
+
+## License
+
+MIT — see [LICENSE](/LICENSE) (text in repo root).
