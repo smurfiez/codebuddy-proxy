@@ -1,9 +1,9 @@
 // codebuddy-proxy: OpenAI-compatible endpoint over CodeBuddy's models.
 //
 // Talks directly to https://copilot.tencent.com/v2/chat/completions (OpenAI wire
-// format) using the sign-in token from the local CodeBuddy IDE apps - no node
-// subprocess. The backend requires stream=true, so requests are always sent
-// streaming; non-streaming clients get the SSE stream collected server-side.
+// format) using the sign-in token from the local CodeBuddy IDE apps. The backend
+// requires stream=true, so requests are always sent streaming; non-streaming
+// clients get the SSE stream collected server-side.
 //
 //   GET  /healthz                   -> {"ok":true} (no auth, no upstream call)
 //   GET  /v1/models                 -> live chat catalog from /v3/config
@@ -16,6 +16,9 @@
 //   MAX_CONCURRENT          default 3 - proxy self-throttle on in-flight backend calls
 //   CODEBUDDY_PROXY_LOG     log file path (default codebuddy-proxy.log in cwd)
 //   CODEBUDDY_ACCESS_TOKEN  override token instead of reading the IDE secret storage
+//   CODEBUDDY_TOKEN_FILE    path to a token file (bare token or session JSON);
+//                           default locations ~/.codebuddy/token.json and
+//                           ~/.codebuddy/credentials.json are also probed
 //   CODEBUDDY_UPSTREAM_BASE default https://copilot.tencent.com (testing)
 //
 // Stateless by design: each request forwards the client's full messages[]. Send
@@ -41,7 +44,12 @@ use tokio::sync::Semaphore;
 const DEFAULT_UPSTREAM: &str = "https://copilot.tencent.com";
 const USER_AGENT: &str = "CLI/2.189.0 CodeBuddy/2.189.0";
 const FALLBACK_MODEL: &str = "hy4flash-free";
-const MEDIA_TAGS: [&str; 4] = ["text-to-image", "image-to-image", "text-to-video", "image-to-video"];
+const MEDIA_TAGS: [&str; 4] = [
+    "text-to-image",
+    "image-to-image",
+    "text-to-video",
+    "image-to-video",
+];
 
 #[derive(Clone)]
 struct AppState {
@@ -58,7 +66,11 @@ fn log_line(state: &AppState, msg: &str) {
     let ts = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
     let line = format!("[{ts}] {msg}");
     println!("{line}");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&*state.log_path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&*state.log_path)
+    {
         use std::io::Write;
         let _ = writeln!(f, "{line}");
     }
@@ -164,13 +176,19 @@ fn err_response(status: StatusCode, message: impl Into<String>) -> Response {
 fn upstream_error(status: StatusCode, bytes: &[u8]) -> Response {
     let (msg, code) = match serde_json::from_slice::<Value>(bytes) {
         Ok(v) => (
-            v["msg"].as_str().or_else(|| v["message"].as_str())
-                .unwrap_or("upstream error").to_string(),
+            v["msg"]
+                .as_str()
+                .or_else(|| v["message"].as_str())
+                .unwrap_or("upstream error")
+                .to_string(),
             v["code"].clone(),
         ),
         Err(_) => (snippet(bytes, 300), Value::Null),
     };
-    (status, Json(json!({"error": {"message": msg, "type": "upstream_error", "code": code}})))
+    (
+        status,
+        Json(json!({"error": {"message": msg, "type": "upstream_error", "code": code}})),
+    )
         .into_response()
 }
 
@@ -190,7 +208,8 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
             "name": m.name, "context_length": m.context,
             "max_output_tokens": m.output, "tools": m.tools, "images": m.images
         })).collect::<Vec<_>>()
-    })).into_response()
+    }))
+    .into_response()
 }
 
 async fn send_chat(
@@ -200,7 +219,9 @@ async fn send_chat(
     req_id: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let req = with_upstream_headers(
-        state.http.post(format!("{}/v2/chat/completions", state.upstream)),
+        state
+            .http
+            .post(format!("{}/v2/chat/completions", state.upstream)),
         token,
         req_id,
     );
@@ -213,9 +234,11 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     }
 
     let Some(token) = token::access_token(false) else {
-        return err_response(StatusCode::UNAUTHORIZED,
+        return err_response(
+            StatusCode::UNAUTHORIZED,
             "no CodeBuddy login token found - open CodeBuddy CN and sign in \
-             (or set CODEBUDDY_ACCESS_TOKEN)");
+             (or set CODEBUDDY_ACCESS_TOKEN / CODEBUDDY_TOKEN_FILE)",
+        );
     };
 
     let messages = body.0.get("messages").cloned().unwrap_or(Value::Null);
@@ -224,28 +247,60 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     }
 
     // log every request BEFORE model validation, so client misconfigurations show up too
-    let stream = body.0.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
-    let msg_count = body.0.get("messages").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
-    let tool_count = body.0.get("tools").and_then(|m| m.as_array()).map(|a| a.len()).unwrap_or(0);
-    log_line(&state, &format!(
+    let stream = body
+        .0
+        .get("stream")
+        .and_then(|s| s.as_bool())
+        .unwrap_or(false);
+    let msg_count = body
+        .0
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let tool_count = body
+        .0
+        .get("tools")
+        .and_then(|m| m.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    log_line(
+        &state,
+        &format!(
         "POST /v1/chat/completions model={} stream={stream} msgs={msg_count} tools={tool_count}",
         body.0.get("model").and_then(|m| m.as_str()).unwrap_or("(default)")
-    ));
+    ),
+    );
 
     // model: accept bare id or "<any-provider>/<id>" (opencode sends provider-prefixed ids)
     let requested = body.0.get("model").and_then(|m| m.as_str()).unwrap_or("");
     let wanted = requested.rsplit('/').next().unwrap_or("").to_string();
     // default = hy4flash-free when present, else the first catalog model
     let wanted = if wanted.is_empty() {
-        state.catalog.iter().find(|m| m.id == FALLBACK_MODEL)
+        state
+            .catalog
+            .iter()
+            .find(|m| m.id == FALLBACK_MODEL)
             .or_else(|| state.catalog.first())
             .map(|m| m.id.clone())
             .unwrap_or_default()
-    } else { wanted };
+    } else {
+        wanted
+    };
     if !state.catalog.iter().any(|m| m.id == wanted) {
-        return err_response(StatusCode::BAD_REQUEST,
-            format!("unknown model '{}'. Available models: {}", requested,
-                state.catalog.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", ")));
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown model '{}'. Available models: {}",
+                requested,
+                state
+                    .catalog
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
     }
 
     let req_id = headers
@@ -258,8 +313,15 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     // stay under a modest self-throttle on in-flight backend calls
     let _permit = match state.sem.try_acquire() {
         Ok(p) => p,
-        Err(_) => return err_response(StatusCode::TOO_MANY_REQUESTS,
-            format!("proxy busy: max {} concurrent backend call(s)", state.sem.available_permits() + 1)),
+        Err(_) => {
+            return err_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "proxy busy: max {} concurrent backend call(s)",
+                    state.sem.available_permits() + 1
+                ),
+            )
+        }
     };
 
     // Forward the client body as-is (tools, tool_choice, temperature, ...);
@@ -287,24 +349,30 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     match res {
         Err(e) => {
             log_line(&state, &format!("upstream ERROR: {e}"));
-            err_response(StatusCode::BAD_GATEWAY, format!("backend request failed: {e}"))
+            err_response(
+                StatusCode::BAD_GATEWAY,
+                format!("backend request failed: {e}"),
+            )
         }
         Ok(up) => {
-            let status = StatusCode::from_u16(up.status().as_u16())
-                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(up.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             if !status.is_success() {
                 let bytes = up.bytes().await.unwrap_or_default();
-                log_line(&state, &format!(
-                    "upstream {status} model={wanted} req={req_id}: {}",
-                    snippet(&bytes, 400)
-                ));
+                log_line(
+                    &state,
+                    &format!(
+                        "upstream {status} model={wanted} req={req_id}: {}",
+                        snippet(&bytes, 400)
+                    ),
+                );
                 return upstream_error(status, &bytes);
             }
             if stream {
                 // pass the backend's SSE stream straight through, logging its first bytes
-                let byte_stream = up.bytes_stream().map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::Other, e)
-                });
+                let byte_stream = up
+                    .bytes_stream()
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e));
                 let tee = LogStream {
                     inner: byte_stream,
                     buf: Vec::new(),
@@ -324,21 +392,29 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
                 let bytes = up.bytes().await.unwrap_or_default();
                 let text = String::from_utf8_lossy(&bytes);
                 let completion = collect_completion(&text);
-                let reply = completion["choices"][0]["message"]["content"].as_str()
+                let reply = completion["choices"][0]["message"]["content"]
+                    .as_str()
                     .map(|s| s.to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| {
                         match completion["choices"][0]["message"]["tool_calls"].as_array() {
-                            Some(tcs) if !tcs.is_empty() => format!("<tool_calls: {}>",
-                                tcs.iter().filter_map(|t| t["function"]["name"].as_str())
-                                    .collect::<Vec<_>>().join(", ")),
+                            Some(tcs) if !tcs.is_empty() => format!(
+                                "<tool_calls: {}>",
+                                tcs.iter()
+                                    .filter_map(|t| t["function"]["name"].as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
                             _ => String::new(),
                         }
                     });
-                log_line(&state, &format!(
-                    "reply {status} model={wanted} req={req_id}: {}",
-                    snippet(reply.as_bytes(), 300)
-                ));
+                log_line(
+                    &state,
+                    &format!(
+                        "reply {status} model={wanted} req={req_id}: {}",
+                        snippet(reply.as_bytes(), 300)
+                    ),
+                );
                 Json(completion).into_response()
             }
         }
@@ -350,7 +426,12 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
 /// are concatenated per choice index; usage (if any chunk carries it) is kept.
 fn collect_completion(text: &str) -> Value {
     #[derive(Default)]
-    struct TcAcc { id: String, ty: String, name: String, args: String }
+    struct TcAcc {
+        id: String,
+        ty: String,
+        name: String,
+        args: String,
+    }
     #[derive(Default)]
     struct ChoiceAcc {
         content: String,
@@ -366,60 +447,103 @@ fn collect_completion(text: &str) -> Value {
     let mut choices: BTreeMap<usize, ChoiceAcc> = BTreeMap::new();
 
     for line in text.lines() {
-        let Some(data) = line.strip_prefix("data:").map(|s| s.trim()) else { continue };
-        if data == "[DONE]" { break; }
-        let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
-        if id.is_empty() { id = chunk["id"].as_str().unwrap_or("").to_string(); }
-        if model.is_empty() { model = chunk["model"].as_str().unwrap_or("").to_string(); }
-        if created == json!(0) { created = chunk["created"].clone(); }
+        let Some(data) = line.strip_prefix("data:").map(|s| s.trim()) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if id.is_empty() {
+            id = chunk["id"].as_str().unwrap_or("").to_string();
+        }
+        if model.is_empty() {
+            model = chunk["model"].as_str().unwrap_or("").to_string();
+        }
+        if created == json!(0) {
+            created = chunk["created"].clone();
+        }
         if chunk.get("usage").is_some_and(|u| !u.is_null()) {
             usage = Some(chunk["usage"].clone());
         }
-        let Some(arr) = chunk["choices"].as_array() else { continue };
+        let Some(arr) = chunk["choices"].as_array() else {
+            continue;
+        };
         for (pos, choice) in arr.iter().enumerate() {
             let idx = choice["index"].as_u64().unwrap_or(pos as u64) as usize;
             let acc = choices.entry(idx).or_default();
             let delta = &choice["delta"];
-            if let Some(s) = delta["content"].as_str() { acc.content.push_str(s); }
-            if let Some(s) = delta["reasoning_content"].as_str() { acc.reasoning.push_str(s); }
+            if let Some(s) = delta["content"].as_str() {
+                acc.content.push_str(s);
+            }
+            if let Some(s) = delta["reasoning_content"].as_str() {
+                acc.reasoning.push_str(s);
+            }
             if let Some(tcs) = delta["tool_calls"].as_array() {
                 for (tpos, tc) in tcs.iter().enumerate() {
                     let tidx = tc["index"].as_u64().unwrap_or(tpos as u64) as usize;
                     let tacc = acc.tools.entry(tidx).or_default();
-                    if let Some(s) = tc["id"].as_str() { if !s.is_empty() { tacc.id = s.to_string(); } }
-                    if let Some(s) = tc["type"].as_str() { if !s.is_empty() { tacc.ty = s.to_string(); } }
-                    if let Some(s) = tc["function"]["name"].as_str() { tacc.name.push_str(s); }
-                    if let Some(s) = tc["function"]["arguments"].as_str() { tacc.args.push_str(s); }
+                    if let Some(s) = tc["id"].as_str() {
+                        if !s.is_empty() {
+                            tacc.id = s.to_string();
+                        }
+                    }
+                    if let Some(s) = tc["type"].as_str() {
+                        if !s.is_empty() {
+                            tacc.ty = s.to_string();
+                        }
+                    }
+                    if let Some(s) = tc["function"]["name"].as_str() {
+                        tacc.name.push_str(s);
+                    }
+                    if let Some(s) = tc["function"]["arguments"].as_str() {
+                        tacc.args.push_str(s);
+                    }
                 }
             }
             if let Some(f) = choice["finish_reason"].as_str() {
-                if !f.is_empty() { acc.finish = Some(f.to_string()); }
+                if !f.is_empty() {
+                    acc.finish = Some(f.to_string());
+                }
             }
         }
     }
 
-    let out_choices: Vec<Value> = choices.into_iter().map(|(idx, acc)| {
-        let mut msg = json!({"role": "assistant", "content": acc.content});
-        if !acc.reasoning.is_empty() {
-            msg["reasoning_content"] = json!(acc.reasoning);
-        }
-        let tcs: Vec<Value> = acc.tools.values()
-            .filter(|t| !t.id.is_empty() || !t.name.is_empty())
-            .map(|t| json!({
-                "id": t.id,
-                "type": if t.ty.is_empty() { "function" } else { &t.ty },
-                "function": {"name": t.name, "arguments": t.args}
-            }))
-            .collect();
-        let has_tools = !tcs.is_empty();
-        if has_tools {
-            msg["tool_calls"] = Value::Array(tcs);
-        }
-        let finish = acc.finish.unwrap_or_else(|| {
-            if has_tools { "tool_calls".to_string() } else { "stop".to_string() }
-        });
-        json!({"index": idx, "message": msg, "finish_reason": finish})
-    }).collect();
+    let out_choices: Vec<Value> = choices
+        .into_iter()
+        .map(|(idx, acc)| {
+            let mut msg = json!({"role": "assistant", "content": acc.content});
+            if !acc.reasoning.is_empty() {
+                msg["reasoning_content"] = json!(acc.reasoning);
+            }
+            let tcs: Vec<Value> = acc
+                .tools
+                .values()
+                .filter(|t| !t.id.is_empty() || !t.name.is_empty())
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "type": if t.ty.is_empty() { "function" } else { &t.ty },
+                        "function": {"name": t.name, "arguments": t.args}
+                    })
+                })
+                .collect();
+            let has_tools = !tcs.is_empty();
+            if has_tools {
+                msg["tool_calls"] = Value::Array(tcs);
+            }
+            let finish = acc.finish.unwrap_or_else(|| {
+                if has_tools {
+                    "tool_calls".to_string()
+                } else {
+                    "stop".to_string()
+                }
+            });
+            json!({"index": idx, "message": msg, "finish_reason": finish})
+        })
+        .collect();
 
     let mut top = json!({
         "id": if id.is_empty() { format!("chatcmpl-{}", uuid::Uuid::new_v4()) } else { id },
@@ -464,10 +588,15 @@ where
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
-                log_line(&self.state, &format!(
-                    "{}: done total={}B first-bytes: {}",
-                    self.label, self.total, snippet(&self.buf, 300)
-                ));
+                log_line(
+                    &self.state,
+                    &format!(
+                        "{}: done total={}B first-bytes: {}",
+                        self.label,
+                        self.total,
+                        snippet(&self.buf, 300)
+                    ),
+                );
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -479,24 +608,39 @@ where
 #[tokio::main]
 async fn main() {
     let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(8791);
-    let max_conc: usize = std::env::var("MAX_CONCURRENT").ok().and_then(|p| p.parse().ok()).unwrap_or(3);
-    let log_path = std::env::var("CODEBUDDY_PROXY_LOG").map(PathBuf::from)
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(8791);
+    let max_conc: usize = std::env::var("MAX_CONCURRENT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(3);
+    let log_path = std::env::var("CODEBUDDY_PROXY_LOG")
+        .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("codebuddy-proxy.log"));
     let upstream = std::env::var("CODEBUDDY_UPSTREAM_BASE")
         .unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string())
-        .trim_end_matches('/').to_string();
+        .trim_end_matches('/')
+        .to_string();
 
     let Some(startup_token) = token::access_token(true) else {
         eprintln!("No CodeBuddy login token found. Open CodeBuddy CN once and sign in,");
-        eprintln!("or set CODEBUDDY_ACCESS_TOKEN=<access token>.");
+        eprintln!("or set CODEBUDDY_ACCESS_TOKEN=<access token> / CODEBUDDY_TOKEN_FILE=<path>.");
         std::process::exit(1);
     };
 
     let http = reqwest::Client::new();
     let catalog = fetch_models(&http, &upstream, &startup_token).await;
-    println!("[catalog] {} chat model(s): {}", catalog.len(),
-        catalog.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "));
+    println!(
+        "[catalog] {} chat model(s): {}",
+        catalog.len(),
+        catalog
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     let state = AppState {
         http,
@@ -514,7 +658,9 @@ async fn main() {
         .route("/v1/chat/completions", post(chat))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await.unwrap();
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+        .await
+        .unwrap();
     let lan = if host == "0.0.0.0" {
         local_ip_hint()
     } else {

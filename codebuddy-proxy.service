@@ -1,0 +1,17 @@
+[Unit]
+Description=codebuddy-proxy (OpenAI-compatible endpoint over CodeBuddy models)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/codebuddy-proxy
+ExecStart=%h/Projects/codebuddy-proxy/target/release/codebuddy-proxy
+Environment=PORT=8791
+Environment=HOST=127.0.0.1
+# Environment=OPENAI_COMPAT_KEY=pick-a-secret
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

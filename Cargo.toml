@@ -1,6 +1,6 @@
 [package]
 name = "codebuddy-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -12,8 +12,10 @@ serde_json = "1"
 futures = "0.3"
 uuid = { version = "1", features = ["v4"] }
 humantime = "2"
-# CodeBuddy IDE secret-storage token loading (macOS)
+# CodeBuddy IDE secret-storage token loading (macOS/Windows/Linux)
 rusqlite = { version = "0.32", features = ["bundled"] }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+aes-gcm = "0.10"
+base64 = "0.22"
 sha1 = "0.10"

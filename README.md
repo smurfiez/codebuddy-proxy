@@ -34,15 +34,21 @@ your apps (OpenAI SDK, opencode, curl, …)
 ## Requirements
 
 - **Rust 1.75+** (`rustup`) — to build; nothing else at runtime
-- **macOS + a signed-in CodeBuddy IDE**: the proxy reads the login token the
-  IDE stores in its VSCode secret storage
-  (`~/Library/Application Support/CodeBuddy CN/User/globalStorage/state.vscdb`,
-  decrypted with the keychain item `CodeBuddy CN Safe Storage`). The
-  international CodeBuddy app's storage is read as a fallback.
-  On first run macOS may ask you to allow the read — click **Allow**.
-- Windows/Linux IDE secret storage works differently and is **not** supported
-  in v1 — but `CODEBUDDY_ACCESS_TOKEN` (below) bypasses token loading entirely
-  anywhere.
+- **A signed-in CodeBuddy IDE on macOS, Windows, or Linux**: the proxy reads
+  the login token from the IDE's VSCode secret storage, decrypted per
+  platform using the same scheme Electron's `safeStorage` uses:
+  - **macOS** — keychain password (`<App> Safe Storage`) → AES-128-CBC.
+    First run may prompt you to allow the read — click **Allow**.
+  - **Linux** — libsecret password (`secret-tool`, application = app name,
+    schema `chrome_libsecret_os_crypt_password_v2`) → AES-128-CBC, or the
+    `peanuts` basic-text fallback when the IDE ran without a secret store.
+    Needs a desktop session with a running keyring (gnome-keyring/KeePassXC
+    via Secret Service); see Troubleshooting for headless/KWallet notes.
+  - **Windows** — AES-256-GCM with the DPAPI-wrapped key from the IDE's
+    `Local State` file (unwrapped via PowerShell `ProtectedData`).
+- The international CodeBuddy app's storage is read as a fallback when CN
+  isn't signed in. `CODEBUDDY_ACCESS_TOKEN` / `CODEBUDDY_TOKEN_FILE`
+  (below) bypass IDE storage entirely, anywhere.
 
 > Usage spends **your** CodeBuddy account's credits/quota (the free
 > `hy4flash-free` model currently costs 0). Everything that hits the proxy
@@ -80,6 +86,7 @@ Or with the OpenAI Python/JS SDKs, set `base_url` / `OPENAI_BASE_URL` the same w
 | `MAX_CONCURRENT` | `3` | max in-flight backend calls (proxy self-throttle) |
 | `CODEBUDDY_PROXY_LOG` | `codebuddy-proxy.log` | log file path (in the working directory) |
 | `CODEBUDDY_ACCESS_TOKEN` | *(unset)* | use this token instead of reading the IDE secret storage |
+| `CODEBUDDY_TOKEN_FILE` | *(unset)* | path to a token file (bare token, or JSON with `auth.accessToken` / `accessToken` / `token`); `~/.codebuddy/token.json` and `~/.codebuddy/credentials.json` are probed by default |
 | `CODEBUDDY_UPSTREAM_BASE` | `https://copilot.tencent.com` | upstream base (testing) |
 
 The token is cached for 60 seconds and re-read from the IDE storage on an
@@ -165,6 +172,28 @@ launchctl kickstart -k gui/$(id -u)/com.smurf.codebuddy-proxy
 
 Stop/uninstall: `launchctl bootout gui/$(id -u)/com.smurf.codebuddy-proxy`.
 
+**Linux (systemd user service)** — edit `OPENAI_COMPAT_KEY` in the unit first if you want auth.
+A *user* service is deliberate: it inherits your desktop session bus, so
+libsecret lookups can reach gnome-keyring/KeePassXC:
+
+```
+mkdir -p ~/.config/systemd/user && cp codebuddy-proxy.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now codebuddy-proxy
+loginctl enable-linger $USER    # keep running after logout
+```
+
+**Windows** — PowerShell 5.1+:
+
+```
+winget install Rustlang.Rustup
+powershell -ExecutionPolicy Bypass -File .\codebuddy-proxy.ps1            # checks + build
+powershell -ExecutionPolicy Bypass -File .\codebuddy-proxy.ps1 -Run       # + start
+```
+
+Token comes from `%APPDATA%\CodeBuddy CN\` (sign in to the IDE once first).
+For keep-alive use Task Scheduler or NSSM instead of launchd/systemd.
+
 ## Using with opencode
 
 Add to `~/.config/opencode/opencode.json`:
@@ -212,15 +241,21 @@ entries above.
 | empty replies with `finish_reason: "length"` | reasoning model spent `max_tokens` thinking; raise the budget |
 | `unknown model` 400 | id not in the startup catalog — check `GET /v1/models`, restart proxy to refresh the catalog |
 | `proxy busy` 429 | more than `MAX_CONCURRENT` (default 3) in-flight calls; raise `MAX_CONCURRENT` |
+| Linux: "No CodeBuddy login token found" despite IDE sign-in | no Secret Service reachable from the proxy's environment (headless/SSH/system service), `secret-tool` missing (`libsecret-tools` package), or KWallet-only desktop (not read natively). Run as a `systemctl --user` service inside your desktop session, or bypass with `CODEBUDDY_TOKEN_FILE`. Verify the keyring entry: `secret-tool lookup application "CodeBuddy CN" xdg:schema chrome_libsecret_os_crypt_password_v2` |
+| Windows: token load fails but env override works | DPAPI unwrap via PowerShell failed (e.g. `pwsh` without the ProtectedData assembly, or IDE profile under a different user). Keep `powershell.exe` (5.1) available, or use `CODEBUDDY_TOKEN_FILE` |
 
 ## How it works
 
 - One async Rust process; stateless HTTP → HTTP(S) translation
 - The model catalog comes from CodeBuddy's `/v3/config` product endpoint at startup
 - Auth is the CodeBuddy IDE's own sign-in session, decrypted read-only from
-  its VSCode secret storage (keychain password → AES-128-CBC), sent as
+  its VSCode secret storage using each platform's Electron `safeStorage`
+  scheme (macOS keychain + AES-128-CBC; Linux libsecret/`peanuts` +
+  AES-128-CBC; Windows DPAPI-wrapped key + AES-256-GCM), sent as
   `Authorization: Bearer …` plus `x-domain` / `x-product` / `x-request-id`
-  headers, mirroring what the official CLI sends
+  headers, mirroring what the official CLI sends. Token files
+  (`CODEBUDDY_TOKEN_FILE`, `~/.codebuddy/token.json`) are honoured first
+  when present, which also covers KWallet/headless setups
 - SSE streams are piped through byte-for-byte (the backend already speaks
   OpenAI chunk format); the code differs from freepi-proxy mainly in token
   loading and in collecting streams for non-streaming clients

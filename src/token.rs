@@ -1,15 +1,26 @@
-// CodeBuddy IDE login-token loading (macOS).
+// CodeBuddy IDE login-token loading (macOS / Windows / Linux).
 //
-// Order: CODEBUDDY_ACCESS_TOKEN env, then the CodeBuddy CN IDE's VSCode secret
-// storage, then the international CodeBuddy IDE's. The IDE stores its session
-// JSON encrypted in state.vscdb ("secret://" ItemTable rows): a Node Buffer
-// JSON blob, "v10"-prefixed AES-128-CBC ciphertext, key derived from the
-// keychain "Safe Storage" password via PBKDF2-SHA1(salt="saltysalt", 1003
-// iterations), IV = 16 space bytes. Plaintext: {account:{uid},auth:{...}}.
+// Priority: CODEBUDDY_ACCESS_TOKEN env > token files (CODEBUDDY_TOKEN_FILE,
+// ~/.codebuddy/token.json, ~/.codebuddy/credentials.json) > CodeBuddy CN IDE
+// secret storage > international CodeBuddy IDE secret storage.
 //
-// Read-only: this module never writes the IDE databases. The access token is
-// cached for 60s and re-read on demand (force) after an upstream 401, mirroring
+// The IDEs are Electron apps; their extension secrets live in the VSCode
+// secret storage (state.vscdb ItemTable, "secret://" keys) encrypted with
+// Electron safeStorage (= Chromium OSCrypt), whose format differs per OS:
+//   macOS:   "v10" + AES-128-CBC, key = PBKDF2-HMAC-SHA1(keychain password,
+//            "saltysalt", 1003 iters, 16 bytes), IV = 16 spaces. Password:
+//            keychain service "<App> Safe Storage", account "<App> Key".
+//   Linux:   "v11" + AES-128-CBC, PBKDF2 1 iter, password from libsecret
+//            (application=<App>, xdg:schema=chrome_libsecret_os_crypt_password_v2);
+//            or "v10" + literal password "peanuts" (basic_text fallback).
+//   Windows: "v10" + AES-256-GCM (nonce 12 bytes after prefix, 16-byte tag);
+//            the 32-byte key is DPAPI-wrapped base64 in "Local State"
+//            (os_crypt.encrypted_key, "DPAPI"-prefixed blob).
+//
+// Read-only: this module never writes IDE files. The access token is cached
+// for 60s and re-read on demand (force) after an upstream 401, mirroring
 // freepi-proxy's "re-read the stored token" behaviour at a polite cadence.
+// KWallet-only Linux setups are not covered natively (token file fallback).
 
 use serde_json::Value;
 use std::path::PathBuf;
@@ -26,24 +37,18 @@ pub struct Session {
 }
 
 struct Source {
-    // relative to ~/Library/Application Support/
-    db_rel: &'static str,
-    keychain_service: &'static str,
-    keychain_account: &'static str,
+    /// Electron app name == user-data directory name on every platform.
+    app: &'static str,
     secret_key: &'static str,
 }
 
 const CN: Source = Source {
-    db_rel: "CodeBuddy CN/User/globalStorage/state.vscdb",
-    keychain_service: "CodeBuddy CN Safe Storage",
-    keychain_account: "CodeBuddy CN Key",
+    app: "CodeBuddy CN",
     secret_key: "planning-genie.new.accessTokencn",
 };
 
 const INTL: Source = Source {
-    db_rel: "CodeBuddy/User/globalStorage/state.vscdb",
-    keychain_service: "CodeBuddy Safe Storage",
-    keychain_account: "CodeBuddy Key",
+    app: "CodeBuddy",
     secret_key: "planning-genie.new.accessToken",
 };
 
@@ -54,42 +59,35 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn keychain_password(service: &str, account: &str) -> Option<String> {
-    let out = Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Electron user-data dir for an app, per platform.
+fn user_data_dir(app: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        home()?.join("Library/Application Support").join(app).into()
     }
-    let s = String::from_utf8_lossy(&out.stdout)
-        .trim_end_matches(['\n', '\r'])
-        .to_string();
-    if s.is_empty() { None } else { Some(s) }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home()?.join(".config").into());
+        base?.join(app).into()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var("APPDATA").ok()?;
+        PathBuf::from(appdata).join(app).into()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = app;
+        None
+    }
 }
 
-/// Decrypt a VSCode secret-storage value (Buffer JSON, "v10" prefix) into a Session.
-fn decrypt(password: &str, stored: &str) -> Option<Session> {
-    use aes::Aes128;
-    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
-
-    let v: Value = serde_json::from_str(stored).ok()?;
-    let arr = v.get("data")?.as_array()?;
-    let mut raw: Vec<u8> = Vec::with_capacity(arr.len());
-    for n in arr {
-        raw.push(u8::try_from(n.as_u64()?).ok()?);
-    }
-    if raw.len() < 4 || &raw[..3] != b"v10" {
-        return None;
-    }
-    raw.drain(..3);
-
-    let mut key = [0u8; 16];
-    pbkdf2_hmac_sha1(password.as_bytes(), b"saltysalt", 1003, &mut key);
-    let cipher = cbc::Decryptor::<Aes128>::new((&key).into(), (&[0x20u8; 16]).into());
-    let pt = cipher.decrypt_padded_vec_mut::<Pkcs7>(&raw).ok()?;
-
-    let obj: Value = serde_json::from_slice(&pt).ok()?;
+fn parse_session(pt: &[u8]) -> Option<Session> {
+    let obj: Value = serde_json::from_slice(pt).ok()?;
     Some(Session {
         access_token: obj["auth"]["accessToken"].as_str()?.to_string(),
         refresh_token: obj["auth"]["refreshToken"].as_str().map(|s| s.to_string()),
@@ -97,6 +95,7 @@ fn decrypt(password: &str, stored: &str) -> Option<Session> {
     })
 }
 
+// ---------------------------------------------------------------- PBKDF2/HMAC-SHA1 + AES-128-CBC (macOS/Linux formats)
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     use sha1::{Digest, Sha1};
     let mut k = [0u8; 64];
@@ -143,15 +142,270 @@ fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8
     }
 }
 
+fn decrypt_aes128_cbc(password: &[u8], iterations: u32, ciphertext: &[u8]) -> Option<Vec<u8>> {
+    use aes::Aes128;
+    use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    let mut key = [0u8; 16];
+    pbkdf2_hmac_sha1(password, b"saltysalt", iterations, &mut key);
+    let cipher = cbc::Decryptor::<Aes128>::new((&key).into(), (&[0x20u8; 16]).into());
+    cipher.decrypt_padded_vec_mut::<Pkcs7>(ciphertext).ok()
+}
+
+// ---------------------------------------------------------------- platform passwords
+#[cfg(target_os = "macos")]
+fn platform_password(app: &str) -> Option<String> {
+    let service = format!("{app} Safe Storage");
+    let account = format!("{app} Key");
+    let out = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            &service,
+            "-a",
+            &account,
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\n', '\r'])
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_password(app: &str) -> Option<String> {
+    // Chromium OSCrypt on Linux: libsecret item keyed by
+    // application=<app name>, xdg:schema=chrome_libsecret_os_crypt_password_v2.
+    // A couple of fallbacks for older/alternate Electron builds.
+    let service = format!("{app} Safe Storage");
+    let account = format!("{app} Key");
+    let candidates: Vec<Vec<String>> = vec![
+        vec![
+            "lookup".into(),
+            "application".into(),
+            app.into(),
+            "xdg:schema".into(),
+            "chrome_libsecret_os_crypt_password_v2".into(),
+        ],
+        vec![
+            "lookup".into(),
+            "application".into(),
+            app.into(),
+            "xdg:schema".into(),
+            "chrome_libsecret_os_crypt_password".into(),
+        ],
+        vec![
+            "lookup".into(),
+            "service".into(),
+            service,
+            "account".into(),
+            account,
+        ],
+        vec!["lookup".into(), "application".into(), app.into()],
+    ];
+    for args in candidates {
+        let Ok(out) = Command::new("secret-tool").args(&args).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\n', '\r'])
+            .to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn platform_password(_app: &str) -> Option<String> {
+    None
+}
+
+// ---------------------------------------------------------------- Windows DPAPI (via PowerShell, no extra deps)
+#[cfg(target_os = "windows")]
+fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use std::io::Write;
+    // ProtectedData.Unprotect(current-user DPAPI). Blob goes in on stdin as
+    // base64, plaintext comes back base64 on stdout - no secrets in argv.
+    const SCRIPT: &str = "$ErrorActionPreference='Stop'; \
+        try { Add-Type -AssemblyName System.Security.Cryptography.ProtectedData } catch {}; \
+        $b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); \
+        $p=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null, \
+            [System.Security.Cryptography.DataProtectionScope]::CurrentUser); \
+        [Console]::Out.Write([Convert]::ToBase64String($p))";
+    for exe in ["powershell.exe", "pwsh.exe"] {
+        let child = Command::new(exe)
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else { continue };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(B64.encode(blob).as_bytes()).is_err() {
+                continue;
+            }
+        }
+        let Ok(out) = child.wait_with_output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(pt) = B64.decode(text.trim()) {
+            if !pt.is_empty() {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+/// Windows: the 32-byte AES key from "<userData>/Local State" (DPAPI-wrapped).
+#[cfg(target_os = "windows")]
+fn windows_local_state_key(app: &str) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let path = user_data_dir(app)?.join("Local State");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let encoded = v["os_crypt"]["encrypted_key"].as_str()?;
+    let decoded = B64.decode(encoded).ok()?;
+    let blob = decoded.strip_prefix(b"DPAPI")?;
+    let key = dpapi_unprotect(blob)?;
+    if key.len() == 32 {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decrypt_windows(app: &str, raw: &[u8]) -> Option<Session> {
+    use aes_gcm::{aead::Payload, Aes256Gcm, KeyInit, Nonce};
+    if raw.len() < 3 || &raw[..3] != b"v10" {
+        return None;
+    }
+    let body = &raw[3..];
+    // Current format: AES-256-GCM, nonce = first 12 bytes, tag appended.
+    if let Some(key) = windows_local_state_key(app) {
+        if body.len() >= 12 + 16 {
+            let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+            let nonce = Nonce::from_slice(&body[..12]);
+            if let Ok(pt) = cipher.decrypt(
+                nonce,
+                Payload {
+                    msg: &body[12..],
+                    aad: &[],
+                },
+            ) {
+                if let Some(s) = parse_session(&pt) {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    // Legacy format: the payload itself is a DPAPI blob.
+    if let Some(pt) = dpapi_unprotect(body) {
+        if let Some(s) = parse_session(&pt) {
+            return Some(s);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------- secret-storage reading + dispatch
+/// Decode a state.vscdb secret value into raw ciphertext bytes.
+/// Handles Node Buffer JSON (`{"type":"Buffer","data":[...]}`), the newer
+/// `{"data":"<base64>"}` shape, and a bare base64 string.
+fn stored_bytes(stored: &str) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let trimmed = stored.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return match v.get("data")? {
+            Value::Array(arr) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for n in arr {
+                    out.push(u8::try_from(n.as_u64()?).ok()?);
+                }
+                Some(out)
+            }
+            Value::String(s) => B64.decode(s).ok(),
+            _ => None,
+        };
+    }
+    B64.decode(trimmed).ok()
+}
+
+fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let prefix = &raw[..3];
+    let body = &raw[3..];
+
+    #[cfg(target_os = "windows")]
+    {
+        if prefix == b"v10" {
+            return decrypt_windows(app, raw);
+        }
+    }
+
+    // (password, pbkdf2 iterations) candidates by platform + prefix.
+    let mut tries: Vec<(String, u32)> = Vec::new();
+    if prefix == b"v11" {
+        // Linux libsecret-backed keys (Chromium freedesktop provider).
+        if let Some(pw) = platform_password(app) {
+            tries.push((pw, 1));
+        }
+    } else if prefix == b"v10" {
+        #[cfg(target_os = "macos")]
+        if let Some(pw) = platform_password(app) {
+            tries.push((pw, 1003));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // basic_text fallback first (no secret store configured),
+            // then a real libsecret password if one exists.
+            tries.push(("peanuts".to_string(), 1));
+            if let Some(pw) = platform_password(app) {
+                tries.push((pw, 1));
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        tries.push(("peanuts".to_string(), 1));
+    } else {
+        return None;
+    }
+
+    for (pw, iters) in tries {
+        if let Some(pt) = decrypt_aes128_cbc(pw.as_bytes(), iters, body) {
+            if let Some(s) = parse_session(&pt) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
 fn load_from_source(src: &Source) -> Option<Session> {
-    let db_path = home()?
-        .join("Library/Application Support")
-        .join(src.db_rel);
-    let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .ok()?;
+    let db_path = user_data_dir(src.app)?.join("User/globalStorage/state.vscdb");
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
     let pattern = format!("%\"key\":\"{}\"%", src.secret_key);
     let stored: String = conn
         .query_row(
@@ -160,11 +414,66 @@ fn load_from_source(src: &Source) -> Option<Session> {
             |r| r.get(0),
         )
         .ok()?;
-    let password = keychain_password(src.keychain_service, src.keychain_account)?;
-    decrypt(&password, &stored)
+    let raw = stored_bytes(&stored)?;
+    decrypt_session(src.app, &raw)
 }
 
-/// Fresh load, ignoring the cache: env override, then CN IDE, then INTL IDE.
+// ---------------------------------------------------------------- token files (all platforms)
+fn session_from_token_text(text: &str) -> Option<Session> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            let access = v["auth"]["accessToken"]
+                .as_str()
+                .or_else(|| v["accessToken"].as_str())
+                .or_else(|| v["token"].as_str());
+            if let Some(at) = access {
+                return Some(Session {
+                    access_token: at.to_string(),
+                    refresh_token: v["auth"]["refreshToken"].as_str().map(|s| s.to_string()),
+                    uid: v["account"]["uid"].as_str().map(|s| s.to_string()),
+                });
+            }
+        }
+        return None;
+    }
+    // Bare token: first line, no whitespace inside.
+    let tok = t.lines().next()?.trim();
+    if tok.is_empty() || tok.len() > 8192 || tok.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some(Session {
+        access_token: tok.to_string(),
+        refresh_token: None,
+        uid: None,
+    })
+}
+
+fn load_token_files() -> Option<Session> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("CODEBUDDY_TOKEN_FILE") {
+        if !p.trim().is_empty() {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    if let Some(h) = home() {
+        candidates.push(h.join(".codebuddy/token.json"));
+        candidates.push(h.join(".codebuddy/credentials.json"));
+    }
+    for p in candidates {
+        if let Ok(txt) = std::fs::read_to_string(&p) {
+            if let Some(s) = session_from_token_text(&txt) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Fresh load, ignoring the cache: env token, token files, CN IDE, INTL IDE.
 pub fn load_session() -> Option<Session> {
     if let Ok(t) = std::env::var("CODEBUDDY_ACCESS_TOKEN") {
         if !t.trim().is_empty() {
@@ -174,6 +483,9 @@ pub fn load_session() -> Option<Session> {
                 uid: None,
             });
         }
+    }
+    if let Some(s) = load_token_files() {
+        return Some(s);
     }
     load_from_source(&CN).or_else(|| load_from_source(&INTL))
 }
