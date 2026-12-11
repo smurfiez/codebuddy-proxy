@@ -174,7 +174,11 @@ fn disambiguate_names(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     }
     for m in &mut models {
         if counts.get(&m.name).copied().unwrap_or(0) > 1 {
-            let suffix = m.credits.clone().unwrap_or_else(|| m.id.clone());
+            let suffix = m
+                .credits
+                .clone()
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| m.id.clone());
             m.name = format!("{} · {suffix}", m.name);
         }
     }
@@ -304,7 +308,9 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 "free": m.free
             });
             if let Some(c) = &m.credits {
-                o["credits"] = json!(c);
+                if !c.is_empty() {
+                    o["credits"] = json!(c);
+                }
             }
             o
         }).collect::<Vec<_>>()

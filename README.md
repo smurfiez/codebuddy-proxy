@@ -158,7 +158,12 @@ is two backend ids — `hy4flash-free` (`x0.00 credits`, `free: true`) and
 entry and auto-switches free→paid when free quota runs out; the proxy does
 **not** auto-switch (you pick the id, `/v1/quota` shows the free quota
 percent) — it just labels them `Hy4 flash · x0.00 credits` vs
-`Hy4 flash · x0.03 credits` and sets `free: true/false`.
+`Hy4 flash · x0.03 credits` and sets `free: true/false`. INTL has one
+duplicate pair of its own — `deepseek-v4.1-flash` (`x0.00`, free) vs
+`deepseek-v4.1-flash-sg` (`x0.03`, Singapore variant) — plus `hy3` at
+`x0.00`; INTL has no free→paid auto-switch mapping, and its
+`default/fast/balanced/primary-model` entries are server-side routing
+tiers (Auto/Fast/Balanced/Primary), not specific models.
 
 Note: most CodeBuddy models are reasoning models — tiny `max_tokens` values
 get consumed by thinking (`finish_reason: "length"`, empty content). Give
