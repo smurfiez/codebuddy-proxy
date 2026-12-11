@@ -158,6 +158,27 @@ struct ModelInfo {
     tools: bool,
     images: bool,
     credits: Option<String>,
+    free: bool,
+}
+
+/// Several catalog ids can share one display name (e.g. CN "Hy4 flash" is
+/// both hy4flash-free at x0.00 credits and hy4flash at x0.03 - the free/paid
+/// pair of one model, merged into a single picker entry by the official UI).
+/// Suffix duplicates with their credit multiplier (or id) so they stay
+/// tellable apart in generic OpenAI clients.
+fn disambiguate_names(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    use std::collections::HashMap;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in &models {
+        *counts.entry(m.name.clone()).or_default() += 1;
+    }
+    for m in &mut models {
+        if counts.get(&m.name).copied().unwrap_or(0) > 1 {
+            let suffix = m.credits.clone().unwrap_or_else(|| m.id.clone());
+            m.name = format!("{} · {suffix}", m.name);
+        }
+    }
+    models
 }
 
 /// Chat models from the backend's /v3/config product catalog (image/video
@@ -198,13 +219,17 @@ async fn fetch_models(
                                     tools: m["supportsToolCall"] == json!(true),
                                     images: m["supportsImages"] == json!(true),
                                     credits: m["credits"].as_str().map(|s| s.to_string()),
+                                    free: m["credits"]
+                                        .as_str()
+                                        .map(|c| c.starts_with("x0.00"))
+                                        .unwrap_or(false),
                                 })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
                 if !models.is_empty() {
-                    return models;
+                    return disambiguate_names(models);
                 }
             }
             Err(e) => eprintln!("[warn] catalog parse failed: {e}"),
@@ -221,6 +246,7 @@ async fn fetch_models(
         tools: true,
         images: true,
         credits: Some("x0.00 credits".to_string()),
+        free: true,
     }]
 }
 
@@ -274,7 +300,8 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
             let mut o = json!({
                 "id": m.id, "object": "model", "owned_by": "codebuddy",
                 "name": m.name, "context_length": m.context,
-                "max_output_tokens": m.output, "tools": m.tools, "images": m.images
+                "max_output_tokens": m.output, "tools": m.tools, "images": m.images,
+                "free": m.free
             });
             if let Some(c) = &m.credits {
                 o["credits"] = json!(c);

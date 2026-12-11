@@ -152,6 +152,14 @@ Provider-prefixed ids are accepted too (`codebuddy/hy4flash-free`). Unknown
 ids get a `400` listing the valid ones. The default is `hy4flash-free` when
 present, else the first catalog model.
 
+Duplicate display names are disambiguated in `/v1/models`: on CN, "Hy4 flash"
+is two backend ids — `hy4flash-free` (`x0.00 credits`, `free: true`) and
+`hy4flash` (`x0.03 credits`). The official UI merges them into one picker
+entry and auto-switches free→paid when free quota runs out; the proxy does
+**not** auto-switch (you pick the id, `/v1/quota` shows the free quota
+percent) — it just labels them `Hy4 flash · x0.00 credits` vs
+`Hy4 flash · x0.03 credits` and sets `free: true/false`.
+
 Note: most CodeBuddy models are reasoning models — tiny `max_tokens` values
 get consumed by thinking (`finish_reason: "length"`, empty content). Give
 agent use-cases a normal budget.
