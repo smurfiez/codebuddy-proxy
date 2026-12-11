@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.smurf.codebuddy-proxy-intl</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/smurf/Projects/codebuddy-proxy/target/release/codebuddy-proxy</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/smurf/Projects/codebuddy-proxy</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PORT</key>
+		<string>8792</string>
+		<key>HOST</key>
+		<string>127.0.0.1</string>
+		<key>CODEBUDDY_REGION</key>
+		<string>intl</string>
+		<key>CODEBUDDY_PROXY_LOG</key>
+		<string>/Users/smurf/Projects/codebuddy-proxy/codebuddy-proxy-intl.log</string>
+		<!-- Uncomment and set to require clients to send Authorization: Bearer <key> -->
+		<!-- <key>OPENAI_COMPAT_KEY</key><string>pick-a-secret</string> -->
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/Users/smurf/Projects/codebuddy-proxy/codebuddy-proxy-intl.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/smurf/Projects/codebuddy-proxy/codebuddy-proxy-intl.err.log</string>
+</dict>
+</plist>

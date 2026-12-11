@@ -87,11 +87,49 @@ Or with the OpenAI Python/JS SDKs, set `base_url` / `OPENAI_BASE_URL` the same w
 | `CODEBUDDY_PROXY_LOG` | `codebuddy-proxy.log` | log file path (in the working directory) |
 | `CODEBUDDY_ACCESS_TOKEN` | *(unset)* | use this token instead of reading the IDE secret storage |
 | `CODEBUDDY_TOKEN_FILE` | *(unset)* | path to a token file (bare token, or JSON with `auth.accessToken` / `accessToken` / `token`); `~/.codebuddy/token.json` and `~/.codebuddy/credentials.json` are probed by default |
+| `CODEBUDDY_REGION` | *(auto)* | `cn` or `intl`: pin this instance to that region's IDE login (see Regions) |
 | `CODEBUDDY_UPSTREAM_BASE` | `https://copilot.tencent.com` | upstream base (testing) |
 
 The token is cached for 60 seconds and re-read from the IDE storage on an
 upstream `401` (the IDE refreshes its copy in place — access tokens live
 ~28 days), so a re-login in CodeBuddy is picked up without a proxy restart.
+
+## Regions: CN + international side by side
+
+CodeBuddy has two regional backends with separate logins and catalogs:
+
+| region | upstream | `x-domain` | IDE app |
+| --- | --- | --- | --- |
+| `cn` (default) | `https://copilot.tencent.com` | `www.codebuddy.cn` | CodeBuddy CN |
+| `intl` | `https://www.codebuddy.ai` | `www.codebuddy.ai` | CodeBuddy (international) |
+
+One proxy process serves **one** region (its catalog is fetched from that
+region's upstream at startup). To use both at once, run **two instances on
+different ports**:
+
+```
+PORT=8791 HOST=127.0.0.1 ./target/release/codebuddy-proxy                                  # CN
+PORT=8792 HOST=127.0.0.1 CODEBUDDY_REGION=intl CODEBUDDY_PROXY_LOG=codebuddy-proxy-intl.log \
+  ./target/release/codebuddy-proxy                                                          # INTL
+```
+
+With `CODEBUDDY_REGION` set explicitly, that region's IDE login is read
+first (token files are only a fallback), which is what makes the two
+instances pick different logins reliably. Without it, token files win,
+then CN, then INTL. Note env/token-file sessions always talk to the CN
+upstream unless `CODEBUDDY_UPSTREAM_BASE` overrides it.
+
+The catalogs differ: CN has 30 chat models (incl. the free
+`hy4flash-free`), INTL has 26 (aliases like `fast-model`/`default-model`,
+GPT-5.x/6.x, Grok, Gemini — no `hy4flash-free`; the default then falls back
+to the first catalog model). `GET /v1/models` always reflects the running
+instance's region.
+
+On macOS both launchd units are in the repo root
+(`com.smurf.codebuddy-proxy.plist` :8791 CN,
+`com.smurf.codebuddy-proxy-intl.plist` :8792 INTL); on Linux, duplicate the
+systemd unit with `PORT=8792` + `CODEBUDDY_REGION=intl` +
+`CODEBUDDY_PROXY_LOG=codebuddy-proxy-intl.log`.
 
 ## Models
 
@@ -143,6 +181,12 @@ result and continue.
 - The stream ends with one trailing empty `function_call` chunk before
   `[DONE]`; pass-through clients tolerate it, and the non-stream collector
   ignores it.
+- **International gateway extras.** INTL chat calls must carry the official
+  client's trace headers (the proxy adds them automatically in `intl`
+  mode) and must start with a `system` message — the proxy prepends a
+  neutral system prompt when the first message isn't one (logged).
+  OpenCode always sends a system prompt, so this only affects direct
+  API clients. The CN gateway needs neither.
 - There is no per-account session-slot limit like free-pi's; requests are
   keyed only by the `x-request-id` header (your `X-Conversation-Id` is
   reused as it when sent).
@@ -168,6 +212,10 @@ logged in full. The log also mirrors to stdout.
 cp com.smurf.codebuddy-proxy.plist ~/Library/LaunchAgents/
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.smurf.codebuddy-proxy.plist
 launchctl kickstart -k gui/$(id -u)/com.smurf.codebuddy-proxy
+# international instance on :8792 (optional, runs alongside CN):
+cp com.smurf.codebuddy-proxy-intl.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.smurf.codebuddy-proxy-intl.plist
+launchctl kickstart -k gui/$(id -u)/com.smurf.codebuddy-proxy-intl
 ```
 
 Stop/uninstall: `launchctl bootout gui/$(id -u)/com.smurf.codebuddy-proxy`.
@@ -230,6 +278,31 @@ The `apiKey` value is ignored when the proxy runs without
 provider without one. Then use e.g. `--model codebuddy/hy4flash-free`.
 `/v1/models` carries every model's limits/flags if you want more than two
 entries above.
+
+For the international instance (:8792) register a second provider the same
+way — its catalog is different, so generate the `models` block from
+`http://127.0.0.1:8792/v1/models`:
+
+```jsonc
+{
+  "providers": {
+    "codebuddy-intl": {
+      "name": "CodeBuddy (intl)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8792/v1", "apiKey": "anything" },
+      "models": {
+        "glm-5.3-flash": {
+          "name": "GLM 5.3 Flash",
+          "capabilities": { "tools": true, "attachment": true }
+        }
+      }
+    }
+  }
+}
+```
+
+Then `--model codebuddy-intl/glm-5.3-flash` uses your international login
+while `--model codebuddy/...` keeps using CN.
 
 ## Troubleshooting
 

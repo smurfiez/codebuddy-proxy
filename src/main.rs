@@ -19,7 +19,9 @@
 //   CODEBUDDY_TOKEN_FILE    path to a token file (bare token or session JSON);
 //                           default locations ~/.codebuddy/token.json and
 //                           ~/.codebuddy/credentials.json are also probed
-//   CODEBUDDY_UPSTREAM_BASE default https://copilot.tencent.com (testing)
+//   CODEBUDDY_REGION        cn (default) or intl - which IDE login to prefer
+//                           when reading native secret storage
+//   CODEBUDDY_UPSTREAM_BASE override the regional upstream base (testing)
 //
 // Stateless by design: each request forwards the client's full messages[]. Send
 // an `X-Conversation-Id` header to reuse it as the upstream x-request-id for a
@@ -41,7 +43,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::sync::Semaphore;
 
-const DEFAULT_UPSTREAM: &str = "https://copilot.tencent.com";
 const USER_AGENT: &str = "CLI/2.189.0 CodeBuddy/2.189.0";
 const FALLBACK_MODEL: &str = "hy4flash-free";
 const MEDIA_TAGS: [&str; 4] = [
@@ -54,7 +55,7 @@ const MEDIA_TAGS: [&str; 4] = [
 #[derive(Clone)]
 struct AppState {
     http: reqwest::Client,
-    upstream: Arc<String>,
+    upstream_override: Option<Arc<String>>,
     catalog: Arc<Vec<ModelInfo>>,
     sem: Arc<Semaphore>,
     key: Option<Arc<String>>,
@@ -82,15 +83,49 @@ fn snippet(bytes: &[u8], max: usize) -> String {
 }
 
 fn with_upstream_headers(
-    rb: reqwest::RequestBuilder,
-    token: &str,
+    mut rb: reqwest::RequestBuilder,
+    session: &token::Session,
     req_id: &str,
+    trace_model: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    rb.bearer_auth(token)
+    rb = rb
+        .bearer_auth(&session.access_token)
         .header("User-Agent", USER_AGENT)
-        .header("x-domain", "www.codebuddy.cn")
+        .header("x-domain", session.x_domain)
         .header("x-product", "SaaS")
-        .header("x-request-id", req_id)
+        .header("x-request-id", req_id);
+    // The international gateway performs "channel verification": chat calls
+    // must carry the official client's trace header set (all ids = one random
+    // dashless-uuid value, plus X-Model-ID and B3 sampling headers).
+    if session.intl {
+        if let Some(model) = trace_model {
+            let pn = uuid::Uuid::new_v4().simple().to_string();
+            let span = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+            let parent = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+            rb = rb
+                .header("X-Trace-ID", &pn)
+                .header("X-Request-ID", &pn)
+                .header("X-Conversation-ID", &pn)
+                .header("X-Conversation-Request-ID", &pn)
+                .header("X-Conversation-Message-ID", &pn)
+                .header("X-Model-ID", model)
+                .header("X-Request-Trace-Id", uuid::Uuid::new_v4().to_string())
+                .header("X-Env-ID", "production")
+                .header("X-B3-TraceId", &pn)
+                .header("X-B3-ParentSpanId", &parent)
+                .header("X-B3-SpanId", &span)
+                .header("X-B3-Sampled", "1")
+                .header("b3", format!("{pn}-{span}-1-{parent}"));
+        }
+    }
+    rb
+}
+
+fn effective_upstream(state: &AppState, session: &token::Session) -> String {
+    match &state.upstream_override {
+        Some(u) => (**u).clone(),
+        None => session.upstream.to_string(),
+    }
 }
 
 // ---------------------------------------------------------------- catalog
@@ -106,9 +141,18 @@ struct ModelInfo {
 
 /// Chat models from the backend's /v3/config product catalog (image/video
 /// generation entries filtered out by tag).
-async fn fetch_models(http: &reqwest::Client, upstream: &str, token: &str) -> Vec<ModelInfo> {
+async fn fetch_models(
+    http: &reqwest::Client,
+    upstream: &str,
+    session: &token::Session,
+) -> Vec<ModelInfo> {
     let req_id = uuid::Uuid::new_v4().to_string();
-    let req = with_upstream_headers(http.get(format!("{upstream}/v3/config")), token, &req_id);
+    let req = with_upstream_headers(
+        http.get(format!("{upstream}/v3/config")),
+        session,
+        &req_id,
+        None,
+    );
     match req.send().await {
         Ok(res) if res.status().is_success() => match res.json::<Value>().await {
             Ok(v) => {
@@ -214,16 +258,17 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 async fn send_chat(
     state: &AppState,
-    token: &str,
+    session: &token::Session,
     payload: &Value,
     req_id: &str,
+    model: &str,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    let upstream = effective_upstream(state, session);
     let req = with_upstream_headers(
-        state
-            .http
-            .post(format!("{}/v2/chat/completions", state.upstream)),
-        token,
+        state.http.post(format!("{upstream}/v2/chat/completions")),
+        session,
         req_id,
+        Some(model),
     );
     req.json(payload).send().await
 }
@@ -233,11 +278,11 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
         return err_response(StatusCode::UNAUTHORIZED, "bad bearer token");
     }
 
-    let Some(token) = token::access_token(false) else {
+    let Some(sess) = token::session(false) else {
         return err_response(
             StatusCode::UNAUTHORIZED,
-            "no CodeBuddy login token found - open CodeBuddy CN and sign in \
-             (or set CODEBUDDY_ACCESS_TOKEN / CODEBUDDY_TOKEN_FILE)",
+            "no CodeBuddy login token found - open CodeBuddy CN (or the international \
+             CodeBuddy) and sign in (or set CODEBUDDY_ACCESS_TOKEN / CODEBUDDY_TOKEN_FILE)",
         );
     };
 
@@ -331,14 +376,37 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
     payload["model"] = json!(wanted);
     payload["stream"] = json!(true);
 
-    let res = match send_chat(&state, &token, &payload, &req_id).await {
+    // The international backend rejects requests whose first message is not
+    // system (code 11128). OpenCode always sends a system prompt first, so
+    // this only affects direct API clients; prepend a neutral one if missing.
+    if sess.intl {
+        let needs_system = payload["messages"]
+            .as_array()
+            .and_then(|a| a.first())
+            .map(|m| m["role"] != json!("system"))
+            .unwrap_or(true);
+        if needs_system {
+            if let Some(msgs) = payload["messages"].as_array_mut() {
+                msgs.insert(
+                    0,
+                    json!({"role": "system", "content": "You are a helpful AI assistant."}),
+                );
+            }
+            log_line(
+                &state,
+                "intl backend: prepended system prompt (first message was not system)",
+            );
+        }
+    }
+
+    let res = match send_chat(&state, &sess, &payload, &req_id, &wanted).await {
         Ok(up) if up.status() == StatusCode::UNAUTHORIZED => {
             // The IDE may have refreshed its token since we cached ours: reload
             // once and retry only if the token actually changed.
-            match token::access_token(true) {
-                Some(t2) if t2 != token => {
+            match token::session(true) {
+                Some(s2) if s2.access_token != sess.access_token => {
                     log_line(&state, "upstream 401: reloaded IDE token, retrying once");
-                    send_chat(&state, &t2, &payload, &req_id).await
+                    send_chat(&state, &s2, &payload, &req_id, &wanted).await
                 }
                 _ => Ok(up),
             }
@@ -619,19 +687,22 @@ async fn main() {
     let log_path = std::env::var("CODEBUDDY_PROXY_LOG")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("codebuddy-proxy.log"));
-    let upstream = std::env::var("CODEBUDDY_UPSTREAM_BASE")
-        .unwrap_or_else(|_| DEFAULT_UPSTREAM.to_string())
-        .trim_end_matches('/')
-        .to_string();
+    let upstream_override = std::env::var("CODEBUDDY_UPSTREAM_BASE")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_string());
 
-    let Some(startup_token) = token::access_token(true) else {
-        eprintln!("No CodeBuddy login token found. Open CodeBuddy CN once and sign in,");
+    let Some(startup_session) = token::session(true) else {
+        eprintln!("No CodeBuddy login token found. Open CodeBuddy CN (or the international CodeBuddy) once and sign in,");
         eprintln!("or set CODEBUDDY_ACCESS_TOKEN=<access token> / CODEBUDDY_TOKEN_FILE=<path>.");
+        eprintln!("Set CODEBUDDY_REGION=intl to prefer the international IDE login.");
         std::process::exit(1);
     };
 
     let http = reqwest::Client::new();
-    let catalog = fetch_models(&http, &upstream, &startup_token).await;
+    let startup_upstream = upstream_override
+        .clone()
+        .unwrap_or_else(|| startup_session.upstream.to_string());
+    let catalog = fetch_models(&http, &startup_upstream, &startup_session).await;
     println!(
         "[catalog] {} chat model(s): {}",
         catalog.len(),
@@ -644,7 +715,7 @@ async fn main() {
 
     let state = AppState {
         http,
-        upstream: Arc::new(upstream),
+        upstream_override: upstream_override.map(Arc::from),
         catalog: Arc::new(catalog),
         sem: Arc::new(Semaphore::new(max_conc)),
         key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
@@ -671,7 +742,8 @@ async fn main() {
         urls = format!("{urls} and http://{ip}:{port}/v1");
     }
     println!(
-        "codebuddy-proxy: CodeBuddy on {urls} (auth {})",
+        "codebuddy-proxy: CodeBuddy ({}) on {urls} via {startup_upstream} (auth {})",
+        if startup_session.intl { "intl" } else { "cn" },
         if state.key.is_some() { "on" } else { "OFF" }
     );
     if host != "127.0.0.1" && state.key.is_none() {

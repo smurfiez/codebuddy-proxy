@@ -28,28 +28,45 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[derive(Clone)]
 pub struct Session {
     pub access_token: String,
     #[allow(dead_code)]
     pub refresh_token: Option<String>,
     #[allow(dead_code)]
     pub uid: Option<String>,
+    /// Upstream base for this session's region.
+    pub upstream: &'static str,
+    /// `x-domain` header value the regional gateway expects.
+    pub x_domain: &'static str,
+    /// International region (www.codebuddy.ai): chat additionally requires
+    /// official-client trace headers and a leading system message upstream.
+    pub intl: bool,
 }
 
 struct Source {
     /// Electron app name == user-data directory name on every platform.
     app: &'static str,
     secret_key: &'static str,
+    upstream: &'static str,
+    x_domain: &'static str,
+    intl: bool,
 }
 
 const CN: Source = Source {
     app: "CodeBuddy CN",
     secret_key: "planning-genie.new.accessTokencn",
+    upstream: "https://copilot.tencent.com",
+    x_domain: "www.codebuddy.cn",
+    intl: false,
 };
 
 const INTL: Source = Source {
     app: "CodeBuddy",
     secret_key: "planning-genie.new.accessToken",
+    upstream: "https://www.codebuddy.ai",
+    x_domain: "www.codebuddy.ai",
+    intl: true,
 };
 
 fn home() -> Option<PathBuf> {
@@ -86,12 +103,15 @@ fn user_data_dir(app: &str) -> Option<PathBuf> {
     }
 }
 
-fn parse_session(pt: &[u8]) -> Option<Session> {
+fn parse_session(pt: &[u8], src: &Source) -> Option<Session> {
     let obj: Value = serde_json::from_slice(pt).ok()?;
     Some(Session {
         access_token: obj["auth"]["accessToken"].as_str()?.to_string(),
         refresh_token: obj["auth"]["refreshToken"].as_str().map(|s| s.to_string()),
         uid: obj["account"]["uid"].as_str().map(|s| s.to_string()),
+        upstream: src.upstream,
+        x_domain: src.x_domain,
+        intl: src.intl,
     })
 }
 
@@ -294,14 +314,14 @@ fn windows_local_state_key(app: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "windows")]
-fn decrypt_windows(app: &str, raw: &[u8]) -> Option<Session> {
+fn decrypt_windows(src: &Source, raw: &[u8]) -> Option<Session> {
     use aes_gcm::{aead::Payload, Aes256Gcm, KeyInit, Nonce};
     if raw.len() < 3 || &raw[..3] != b"v10" {
         return None;
     }
     let body = &raw[3..];
     // Current format: AES-256-GCM, nonce = first 12 bytes, tag appended.
-    if let Some(key) = windows_local_state_key(app) {
+    if let Some(key) = windows_local_state_key(src.app) {
         if body.len() >= 12 + 16 {
             let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
             let nonce = Nonce::from_slice(&body[..12]);
@@ -312,7 +332,7 @@ fn decrypt_windows(app: &str, raw: &[u8]) -> Option<Session> {
                     aad: &[],
                 },
             ) {
-                if let Some(s) = parse_session(&pt) {
+                if let Some(s) = parse_session(&pt, src) {
                     return Some(s);
                 }
             }
@@ -320,7 +340,7 @@ fn decrypt_windows(app: &str, raw: &[u8]) -> Option<Session> {
     }
     // Legacy format: the payload itself is a DPAPI blob.
     if let Some(pt) = dpapi_unprotect(body) {
-        if let Some(s) = parse_session(&pt) {
+        if let Some(s) = parse_session(&pt, src) {
             return Some(s);
         }
     }
@@ -350,7 +370,7 @@ fn stored_bytes(stored: &str) -> Option<Vec<u8>> {
     B64.decode(trimmed).ok()
 }
 
-fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
+fn decrypt_session(src: &Source, raw: &[u8]) -> Option<Session> {
     if raw.len() < 4 {
         return None;
     }
@@ -360,7 +380,7 @@ fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
     #[cfg(target_os = "windows")]
     {
         if prefix == b"v10" {
-            return decrypt_windows(app, raw);
+            return decrypt_windows(src, raw);
         }
     }
 
@@ -368,12 +388,12 @@ fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
     let mut tries: Vec<(String, u32)> = Vec::new();
     if prefix == b"v11" {
         // Linux libsecret-backed keys (Chromium freedesktop provider).
-        if let Some(pw) = platform_password(app) {
+        if let Some(pw) = platform_password(src.app) {
             tries.push((pw, 1));
         }
     } else if prefix == b"v10" {
         #[cfg(target_os = "macos")]
-        if let Some(pw) = platform_password(app) {
+        if let Some(pw) = platform_password(src.app) {
             tries.push((pw, 1003));
         }
         #[cfg(target_os = "linux")]
@@ -381,7 +401,7 @@ fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
             // basic_text fallback first (no secret store configured),
             // then a real libsecret password if one exists.
             tries.push(("peanuts".to_string(), 1));
-            if let Some(pw) = platform_password(app) {
+            if let Some(pw) = platform_password(src.app) {
                 tries.push((pw, 1));
             }
         }
@@ -393,7 +413,7 @@ fn decrypt_session(app: &str, raw: &[u8]) -> Option<Session> {
 
     for (pw, iters) in tries {
         if let Some(pt) = decrypt_aes128_cbc(pw.as_bytes(), iters, body) {
-            if let Some(s) = parse_session(&pt) {
+            if let Some(s) = parse_session(&pt, src) {
                 return Some(s);
             }
         }
@@ -415,7 +435,7 @@ fn load_from_source(src: &Source) -> Option<Session> {
         )
         .ok()?;
     let raw = stored_bytes(&stored)?;
-    decrypt_session(src.app, &raw)
+    decrypt_session(src, &raw)
 }
 
 // ---------------------------------------------------------------- token files (all platforms)
@@ -435,6 +455,9 @@ fn session_from_token_text(text: &str) -> Option<Session> {
                     access_token: at.to_string(),
                     refresh_token: v["auth"]["refreshToken"].as_str().map(|s| s.to_string()),
                     uid: v["account"]["uid"].as_str().map(|s| s.to_string()),
+                    upstream: CN.upstream,
+                    x_domain: CN.x_domain,
+                    intl: false,
                 });
             }
         }
@@ -449,6 +472,9 @@ fn session_from_token_text(text: &str) -> Option<Session> {
         access_token: tok.to_string(),
         refresh_token: None,
         uid: None,
+        upstream: CN.upstream,
+        x_domain: CN.x_domain,
+        intl: false,
     })
 }
 
@@ -473,7 +499,8 @@ fn load_token_files() -> Option<Session> {
     None
 }
 
-/// Fresh load, ignoring the cache: env token, token files, CN IDE, INTL IDE.
+/// Fresh load, ignoring the cache: env token, then (explicit region ? native
+/// IDE logins in region order, then token files : token files, then CN, INTL).
 pub fn load_session() -> Option<Session> {
     if let Ok(t) = std::env::var("CODEBUDDY_ACCESS_TOKEN") {
         if !t.trim().is_empty() {
@@ -481,13 +508,33 @@ pub fn load_session() -> Option<Session> {
                 access_token: t,
                 refresh_token: None,
                 uid: None,
+                upstream: CN.upstream,
+                x_domain: CN.x_domain,
+                intl: false,
             });
         }
+    }
+    // Native IDE sources. An explicit CODEBUDDY_REGION (cn|intl) pins this
+    // instance to that region's IDE login first (token files only as fallback)
+    // - this is what lets CN and INTL instances run side by side on different
+    // ports. Without it: token files first, then CN, then INTL.
+    let region = std::env::var("CODEBUDDY_REGION")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "cn" || v == "intl");
+    let (first, second) = match region.as_deref() {
+        Some("intl") => (&INTL, &CN),
+        _ => (&CN, &INTL),
+    };
+    if region.is_some() {
+        return load_from_source(first)
+            .or_else(|| load_from_source(second))
+            .or_else(load_token_files);
     }
     if let Some(s) = load_token_files() {
         return Some(s);
     }
-    load_from_source(&CN).or_else(|| load_from_source(&INTL))
+    load_from_source(first).or_else(|| load_from_source(second))
 }
 
 struct Cache {
@@ -500,22 +547,21 @@ fn cache() -> &'static Mutex<Option<Cache>> {
     C.get_or_init(|| Mutex::new(None))
 }
 
-/// Cached access token (60s TTL). `force` re-reads the sources (used after a 401,
+/// Cached session (60s TTL). `force` re-reads the sources (used after a 401,
 /// when the IDE may have refreshed its own copy in the meantime).
-pub fn access_token(force: bool) -> Option<String> {
+pub fn session(force: bool) -> Option<Session> {
     let mut guard = cache().lock().ok()?;
     if !force {
         if let Some(c) = guard.as_ref() {
             if c.at.elapsed() < Duration::from_secs(60) {
-                return Some(c.session.access_token.clone());
+                return Some(c.session.clone());
             }
         }
     }
-    let session = load_session()?;
-    let tok = session.access_token.clone();
+    let s = load_session()?;
     *guard = Some(Cache {
-        session,
+        session: s.clone(),
         at: Instant::now(),
     });
-    Some(tok)
+    Some(s)
 }
