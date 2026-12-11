@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::sync::Semaphore;
 
@@ -60,6 +60,26 @@ struct AppState {
     sem: Arc<Semaphore>,
     key: Option<Arc<String>>,
     log_path: Arc<PathBuf>,
+    // Last CN quota object seen in a chat response ({percent, reset_at, ...})
+    // plus when it was observed. INTL responses carry quota:null, so this
+    // stays empty there. Served by GET /v1/quota.
+    last_quota: Arc<Mutex<Option<(Value, String)>>>,
+}
+
+/// Record a response's usage.quota (when present and non-null); returns a
+/// short "[quota=..% reset_at=..]" suffix for log lines.
+fn note_quota(state: &AppState, usage: &Value) -> Option<String> {
+    let q = usage.get("quota")?;
+    if q.is_null() {
+        return None;
+    }
+    let ts = humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string();
+    if let Ok(mut guard) = state.last_quota.lock() {
+        *guard = Some((q.clone(), ts));
+    }
+    let pct = &q["percent"];
+    let reset = q["reset_at"].as_str().unwrap_or("");
+    Some(format!("quota={pct}% reset_at={reset}"))
 }
 
 /// Append a timestamped line to the log file and stdout.
@@ -137,6 +157,7 @@ struct ModelInfo {
     output: u64,
     tools: bool,
     images: bool,
+    credits: Option<String>,
 }
 
 /// Chat models from the backend's /v3/config product catalog (image/video
@@ -176,6 +197,7 @@ async fn fetch_models(
                                     output: m["maxOutputTokens"].as_u64().unwrap_or(8_192),
                                     tools: m["supportsToolCall"] == json!(true),
                                     images: m["supportsImages"] == json!(true),
+                                    credits: m["credits"].as_str().map(|s| s.to_string()),
                                 })
                             })
                             .collect()
@@ -198,6 +220,7 @@ async fn fetch_models(
         output: 64_000,
         tools: true,
         images: true,
+        credits: Some("x0.00 credits".to_string()),
     }]
 }
 
@@ -247,11 +270,72 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     }
     Json(json!({
         "object": "list",
-        "data": state.catalog.iter().map(|m| json!({
-            "id": m.id, "object": "model", "owned_by": "codebuddy",
-            "name": m.name, "context_length": m.context,
-            "max_output_tokens": m.output, "tools": m.tools, "images": m.images
-        })).collect::<Vec<_>>()
+        "data": state.catalog.iter().map(|m| {
+            let mut o = json!({
+                "id": m.id, "object": "model", "owned_by": "codebuddy",
+                "name": m.name, "context_length": m.context,
+                "max_output_tokens": m.output, "tools": m.tools, "images": m.images
+            });
+            if let Some(c) = &m.credits {
+                o["credits"] = json!(c);
+            }
+            o
+        }).collect::<Vec<_>>()
+    }))
+    .into_response()
+}
+
+/// GET /v1/quota — the proxy's own informational endpoint (not OpenAI-standard):
+/// the account's paymentType (probed live from the regional billing-meter
+/// endpoint, like the official client does) plus the last CN quota object
+/// observed in a chat response ({model, percent, reset_at}), if any yet.
+/// INTL chat responses carry quota:null, so `quota` stays null there.
+async fn quota(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    log_line(&state, "GET /v1/quota");
+    if !auth_ok(&state, &headers) {
+        return err_response(StatusCode::UNAUTHORIZED, "bad bearer token");
+    }
+    let Some(sess) = token::session(false) else {
+        return err_response(
+            StatusCode::UNAUTHORIZED,
+            "no CodeBuddy login token found - open CodeBuddy CN (or the international \
+             CodeBuddy) and sign in (or set CODEBUDDY_ACCESS_TOKEN / CODEBUDDY_TOKEN_FILE)",
+        );
+    };
+    let upstream = effective_upstream(&state, &sess);
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let payment_type: Option<String> = {
+        let req = with_upstream_headers(
+            state
+                .http
+                .post(format!("{upstream}/v2/billing/meter/get-payment-type")),
+            &sess,
+            &req_id,
+            None,
+        )
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&json!({}));
+        match req.send().await {
+            Ok(res) if res.status().is_success() => match res.json::<Value>().await {
+                Ok(v) => v["data"]["paymentType"].as_str().map(|s| s.to_string()),
+                Err(_) => None,
+            },
+            _ => None,
+        }
+    };
+    let (quota, quota_updated_at) = match state.last_quota.lock() {
+        Ok(guard) => match &*guard {
+            Some((q, ts)) => (q.clone(), Some(ts.clone())),
+            None => (Value::Null, None),
+        },
+        Err(_) => (Value::Null, None),
+    };
+    Json(json!({
+        "region": if sess.intl { "intl" } else { "cn" },
+        "upstream": upstream,
+        "paymentType": payment_type,
+        "quota": quota,
+        "quota_updated_at": quota_updated_at,
     }))
     .into_response()
 }
@@ -444,6 +528,7 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
                 let tee = LogStream {
                     inner: byte_stream,
                     buf: Vec::new(),
+                    tail: Vec::new(),
                     total: 0,
                     state: state.clone(),
                     label: format!("stream {status} model={wanted} req={req_id}"),
@@ -476,10 +561,13 @@ async fn chat(State(state): State<AppState>, headers: HeaderMap, body: Json<Valu
                             _ => String::new(),
                         }
                     });
+                let quota_suffix = note_quota(&state, &completion["usage"])
+                    .map(|n| format!(" [{n}]"))
+                    .unwrap_or_default();
                 log_line(
                     &state,
                     &format!(
-                        "reply {status} model={wanted} req={req_id}: {}",
+                        "reply {status} model={wanted} req={req_id}: {}{quota_suffix}",
                         snippet(reply.as_bytes(), 300)
                     ),
                 );
@@ -631,6 +719,7 @@ fn collect_completion(text: &str) -> Value {
 struct LogStream<S> {
     inner: S,
     buf: Vec<u8>,
+    tail: Vec<u8>,
     total: usize,
     state: AppState,
     label: String,
@@ -649,6 +738,11 @@ where
                     let take = (1024 - self.buf.len()).min(chunk.len());
                     self.buf.extend_from_slice(&chunk[..take]);
                 }
+                self.tail.extend_from_slice(&chunk);
+                if self.tail.len() > 8192 {
+                    let excess = self.tail.len() - 8192;
+                    self.tail.drain(..excess);
+                }
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(e))) => {
@@ -656,10 +750,28 @@ where
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
+                // Quota (CN) rides in the final usage chunk: scan the retained
+                // tail for the last data: line carrying usage.quota.
+                let tail_text = String::from_utf8_lossy(&self.tail);
+                let mut quota_suffix = String::new();
+                for line in tail_text.lines().rev() {
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let Ok(chunk_json) = serde_json::from_str::<Value>(data.trim()) else {
+                        continue;
+                    };
+                    if let Some(usage) = chunk_json.get("usage") {
+                        if let Some(n) = note_quota(&self.state, usage) {
+                            quota_suffix = format!(" [{n}]");
+                            break;
+                        }
+                    }
+                }
                 log_line(
                     &self.state,
                     &format!(
-                        "{}: done total={}B first-bytes: {}",
+                        "{}: done total={}B first-bytes: {}{quota_suffix}",
                         self.label,
                         self.total,
                         snippet(&self.buf, 300)
@@ -720,12 +832,14 @@ async fn main() {
         sem: Arc::new(Semaphore::new(max_conc)),
         key: std::env::var("OPENAI_COMPAT_KEY").ok().map(Arc::from),
         log_path: Arc::new(log_path.clone()),
+        last_quota: Arc::new(Mutex::new(None)),
     };
     println!("[log] writing to {}", log_path.display());
 
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/models", get(models))
+        .route("/v1/quota", get(quota))
         .route("/v1/chat/completions", post(chat))
         .with_state(state.clone());
 

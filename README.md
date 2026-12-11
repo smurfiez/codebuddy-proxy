@@ -26,6 +26,10 @@ your apps (OpenAI SDK, opencode, curl, …)
 - **Tool calling works** — `tools`/`tool_choice` are forwarded as-is and the
   backend answers with proper OpenAI `tool_calls` (verified end-to-end)
 - Real `usage` (token counts, incl. reasoning tokens) in every response
+- **Credit/quota visibility** — CN `usage.quota` (used percent + reset time)
+  is captured from chat responses into the log line and served at
+  `GET /v1/quota` together with the account's `paymentType`; `/v1/models`
+  carries each model's credit multiplier (`credits` field)
 - Request/reply logging to a file, freepi-proxy style
 - Optional bearer auth; loopback by default, LAN-ready
 - No subprocesses at runtime (except one `security` keychain lookup per
@@ -190,6 +194,30 @@ result and continue.
 - There is no per-account session-slot limit like free-pi's; requests are
   keyed only by the `x-request-id` header (your `X-Conversation-Id` is
   reused as it when sent).
+
+## Credit/quota visibility
+
+Upstream chat responses include a `usage` object. On **CN** it carries
+`usage.quota = {model, percent, reset_at, shared_models}` — `percent` is how
+much of that model's quota you've used, `reset_at` the reset epoch — plus
+`credit` charged for the call (`0` on free models). The proxy records the
+last quota object it sees (both streamed and collected responses) and
+returns it, with a live `paymentType` probe, at its own endpoint:
+
+```
+$ curl http://127.0.0.1:8791/v1/quota
+{"region":"cn","upstream":"https://copilot.tencent.com","paymentType":"free",
+ "quota":{"model":"hy4flash-free","percent":0,"reset_at":"1797037971","shared_models":[]},
+ "quota_updated_at":"2026-12-11T01:33:36Z"}
+```
+
+CN reply log lines also gain a `[quota=0% reset_at=…]` suffix. On **INTL**,
+`usage.quota` is always `null`, so `quota` stays null there and only
+`paymentType` (`trial`/`pro`/…) is reported. No upstream endpoint returns an
+absolute remaining-credits number — percent-of-quota plus each model's
+credit multiplier in `/v1/models` (`"credits": "x0.29 credits"`) is all
+there is. Quota state is in-memory only (resets on restart; the next chat
+response repopulates it).
 
 ## Logging
 
